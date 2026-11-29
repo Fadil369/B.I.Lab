@@ -1,0 +1,504 @@
+# BrainSAIT reusable workflow: Postman API contract, governance, MCP testing, and AI-readiness CI
+#
+# Separates distinguishable API contract and runtime gates so a failed build identifies whether
+# agent readiness, structural/governance lint, or behavioral HTTP/MCP assertions regressed:
+#   contract-readiness - offline BrainSAIT openapi_readiness.py gate (0-100 score + PHI/IBAN check)
+#   postman-gates      - Postman CLI structural/governance lint, cloud AI-readiness, and HTTP/MCP runs
+#   workspace-publish  - optional post-merge 'postman workspace push -y' (push events only, never PRs)
+#   gate               - single stable branch-protection status check ("Postman API governance gate")
+#
+# Documentation: docs/postman-api-governance.md
+# Example caller: examples/postman-api-governance.yml
+name: Postman API Governance & AI-Readiness CI
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Relative directory in the calling repository containing OpenAPI or Postman files.
+        type: string
+        default: "."
+      spec-path:
+        description: Relative path (from working-directory) to an OpenAPI 3.x YAML/JSON file. Empty string skips spec gates.
+        type: string
+        default: ""
+      collection-path:
+        description: Relative path (from working-directory) to a Postman v2.1 JSON file or v3 collection directory. Empty string skips collection gates.
+        type: string
+        default: ""
+      environment-path:
+        description: Optional Postman environment file path or UID passed to 'postman collection run -e'. Empty string skips.
+        type: string
+        default: ""
+      globals-path:
+        description: Optional Postman globals file path passed to 'postman collection run -g'. Empty string skips.
+        type: string
+        default: ""
+      workspace-id:
+        description: Optional Postman Workspace ID for workspace-aware spec/workspace governance lint. Empty string skips workspace binding.
+        type: string
+        default: ""
+      min-score:
+        description: Minimum AI-readiness score (0-100) enforced by offline contract-readiness and Postman CLI ai-readiness gates.
+        type: number
+        default: 80
+      run-offline-readiness:
+        description: Run the stdlib BrainSAIT openapi_readiness.py contract and healthcare PHI safety check (requires no cloud credentials).
+        type: boolean
+        default: true
+      run-postman-lint:
+        description: Run Postman CLI structural and governance lint (collection lint, spec lint, workspace lint, or fallback api lint).
+        type: boolean
+        default: true
+      run-postman-ai-readiness:
+        description: Run Postman CLI spec/collection ai-readiness --min-score when supported by the CLI and authenticated.
+        type: boolean
+        default: true
+      run-collection-tests:
+        description: Execute behavioral HTTP and MCP assertions via 'postman collection run' when collection-path is provided.
+        type: boolean
+        default: true
+      allow-stdio-mcp:
+        description: Pass --allow-stdio to 'postman collection run' when trusted local stdio MCP server requests are part of the collection.
+        type: boolean
+        default: false
+      install-dependencies:
+        description: Run 'postman dependency install' before collection execution when collection scripts declare external packages.
+        type: boolean
+        default: false
+      target-base-url:
+        description: Optional isolated target or mock server URL injected via '--env-var base_url=<url>' during collection runs.
+        type: string
+        default: ""
+      publish-on-merge:
+        description: Run 'postman workspace push -y' after gates pass on push events (never runs on pull_request).
+        type: boolean
+        default: false
+      node-version:
+        description: Node.js version used to install postman-cli.
+        type: string
+        default: "24"
+      postman-cli-version:
+        description: npm dist-tag or exact version for 'npm install -g postman-cli@<version>'.
+        type: string
+        default: "latest"
+      artifact-retention-days:
+        description: Days to retain api-readiness-report and postman-runs artifacts.
+        type: number
+        default: 30
+      artifact-suffix:
+        description: Optional suffix appended to uploaded artifact names when calling this workflow multiple times in one run.
+        type: string
+        default: ""
+      tools-ref:
+        description: Git ref of Fadil369/B.I.Lab to load script/api-readiness from. Pin to a tag or commit SHA in production.
+        type: string
+        default: "v1"
+    secrets:
+      POSTMAN_API_KEY:
+        description: Postman API key for workspace-aware lint, Postman AI-readiness, workspace run reporting, and post-merge workspace push.
+        required: false
+      MCP_BEARER_TOKEN:
+        description: Optional bearer token injected as collection environment variables (token and MCP_TOKEN) for authenticated HTTP/MCP test runs.
+        required: false
+      tools-token:
+        description: Optional token with read access to Fadil369/B.I.Lab (only needed while B.I.Lab is private).
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  contract-readiness:
+    name: Contract & Healthcare AI-Readiness (offline)
+    if: inputs.run-offline-readiness && (inputs.spec-path != '' || inputs.collection-path != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out calling repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: src
+          persist-credentials: false
+
+      - name: Check out api-readiness auditor from B.I.Lab
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Fadil369/B.I.Lab
+          ref: ${{ inputs.tools-ref }}
+          token: ${{ secrets.tools-token || github.token }}
+          path: tools
+          persist-credentials: false
+          sparse-checkout: script/api-readiness
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Audit OpenAPI and Postman artifacts for AI-readiness and PHI safety
+        env:
+          WORK_DIR: ${{ inputs.working-directory }}
+          SPEC_PATH: ${{ inputs.spec-path }}
+          COLLECTION_PATH: ${{ inputs.collection-path }}
+          MIN_SCORE: ${{ inputs.min-score }}
+        run: |
+          set -uo pipefail
+          base_dir="src"
+          if [[ -n "$WORK_DIR" && "$WORK_DIR" != "." ]]; then
+            base_dir="src/${WORK_DIR#./}"
+          fi
+          cmd=(
+            python tools/script/api-readiness/openapi_readiness.py
+            --min-score "$MIN_SCORE"
+            --output api-readiness-report.json
+            --markdown-summary "$GITHUB_STEP_SUMMARY"
+          )
+          if [[ -n "$SPEC_PATH" ]]; then
+            cmd+=(--spec "${base_dir}/${SPEC_PATH#./}")
+          fi
+          if [[ -n "$COLLECTION_PATH" ]]; then
+            cmd+=(--collection "${base_dir}/${COLLECTION_PATH#./}")
+          fi
+          "${cmd[@]}"
+          status=$?
+          if [[ $status -ne 0 ]]; then
+            echo "::error title=Contract readiness gate failed::openapi_readiness.py reported score below ${MIN_SCORE} or healthcare PHI/credential safety violations."
+          fi
+          exit "$status"
+
+      - name: Upload API readiness JSON report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: api-readiness-report${{ inputs.artifact-suffix && format('-{0}', inputs.artifact-suffix) || '' }}
+          path: api-readiness-report.json
+          if-no-files-found: ignore
+          retention-days: ${{ inputs.artifact-retention-days }}
+
+  postman-gates:
+    name: Postman CLI Lint, Readiness & Behavioral Tests
+    if: >-
+      (inputs.spec-path != '' || inputs.collection-path != '') &&
+      (inputs.run-postman-lint || inputs.run-postman-ai-readiness || (inputs.run-collection-tests && inputs.collection-path != ''))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Check out calling repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Install Postman CLI
+        env:
+          CLI_VER: ${{ inputs.postman-cli-version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$CLI_VER" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error title=Invalid postman-cli-version::Version must contain only letters, digits, dots, underscores, or hyphens."
+            exit 2
+          fi
+          if npm install -g "postman-cli@${CLI_VER}"; then
+            echo "Installed postman-cli@${CLI_VER} via npm."
+          else
+            echo "Falling back to dl-cli.pstmn.io installer..."
+            curl -sSfL "https://dl-cli.pstmn.io/install/unix.sh" | sh
+            if [[ -d "$HOME/.postman" ]]; then
+              echo "$HOME/.postman" >> "$GITHUB_PATH"
+              export PATH="$HOME/.postman:$PATH"
+            fi
+          fi
+          command -v postman
+          postman --version
+
+      - name: Authenticate Postman CLI (optional)
+        id: auth
+        env:
+          POSTMAN_API_KEY: ${{ secrets.POSTMAN_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${POSTMAN_API_KEY:-}" ]]; then
+            postman login --with-api-key "$POSTMAN_API_KEY"
+            echo "authenticated=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "POSTMAN_API_KEY not provided; running local-only Postman CLI gates."
+            echo "authenticated=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Structural and governance lint
+        if: inputs.run-postman-lint
+        env:
+          SPEC_PATH: ${{ inputs.spec-path }}
+          COLLECTION_PATH: ${{ inputs.collection-path }}
+          WORKSPACE_ID: ${{ inputs.workspace-id }}
+          AUTHENTICATED: ${{ steps.auth.outputs.authenticated }}
+        run: |
+          set -euo pipefail
+          top_help="$(postman -h 2>&1 || true)"
+
+          if [[ -n "$COLLECTION_PATH" ]]; then
+            col_help="$(postman collection -h 2>&1 || true)"
+            if grep -qE '(^|[[:space:]])lint([[:space:]]|$)' <<< "$col_help"; then
+              echo "Running structural lint: postman collection lint ${COLLECTION_PATH} -f error"
+              postman collection lint "$COLLECTION_PATH" -f error
+            else
+              echo "::notice::Installed Postman CLI does not expose 'postman collection lint'; structural check covered by contract-readiness."
+            fi
+          fi
+
+          if [[ -n "$SPEC_PATH" ]]; then
+            if grep -qE '(^|[[:space:]])spec([[:space:]]|$)' <<< "$top_help"; then
+              spec_help="$(postman spec -h 2>&1 || true)"
+              if grep -qE '(^|[[:space:]])lint([[:space:]]|$)' <<< "$spec_help"; then
+                if [[ -n "$WORKSPACE_ID" && "$AUTHENTICATED" == "true" ]]; then
+                  echo "Running workspace governance lint: postman spec lint ${SPEC_PATH} --workspace-id ${WORKSPACE_ID} -f error"
+                  postman spec lint "$SPEC_PATH" --workspace-id "$WORKSPACE_ID" -f error
+                elif [[ "$AUTHENTICATED" == "true" ]]; then
+                  echo "Running spec lint: postman spec lint ${SPEC_PATH} -f error"
+                  postman spec lint "$SPEC_PATH" -f error
+                else
+                  echo "::notice::Skipping cloud-bound 'postman spec lint' because POSTMAN_API_KEY is not configured; offline contract-readiness remains enforced."
+                fi
+              fi
+            elif [[ "$AUTHENTICATED" == "true" ]] && grep -qE '(^|[[:space:]])api([[:space:]]|$)' <<< "$top_help"; then
+              echo "Running fallback API schema lint: postman api lint ${SPEC_PATH}"
+              postman api lint "$SPEC_PATH"
+            else
+              echo "::notice::Skipping cloud-bound API schema lint because POSTMAN_API_KEY is not configured."
+            fi
+          fi
+
+          if [[ -n "$WORKSPACE_ID" && "$AUTHENTICATED" == "true" && -f ".postman/resources.yaml" ]]; then
+            if grep -qE '(^|[[:space:]])workspace([[:space:]]|$)' <<< "$top_help"; then
+              ws_help="$(postman workspace -h 2>&1 || true)"
+              if grep -qE '(^|[[:space:]])lint([[:space:]]|$)' <<< "$ws_help"; then
+                echo "Running workspace entity and binding lint..."
+                postman workspace lint --workspace-id "$WORKSPACE_ID" -f error
+              fi
+            fi
+          fi
+
+      - name: Postman CLI AI-readiness threshold gate
+        if: inputs.run-postman-ai-readiness
+        env:
+          SPEC_PATH: ${{ inputs.spec-path }}
+          COLLECTION_PATH: ${{ inputs.collection-path }}
+          MIN_SCORE: ${{ inputs.min-score }}
+          AUTHENTICATED: ${{ steps.auth.outputs.authenticated }}
+        run: |
+          set -euo pipefail
+          if [[ "$AUTHENTICATED" != "true" ]]; then
+            echo "::notice::POSTMAN_API_KEY not set; skipping hosted 'postman * ai-readiness' gate (enforced offline by contract-readiness)."
+            exit 0
+          fi
+
+          top_help="$(postman -h 2>&1 || true)"
+          ran_any="false"
+
+          if [[ -n "$SPEC_PATH" ]] && grep -qE '(^|[[:space:]])spec([[:space:]]|$)' <<< "$top_help"; then
+            spec_help="$(postman spec -h 2>&1 || true)"
+            if grep -q 'ai-readiness' <<< "$spec_help"; then
+              echo "Running Postman spec AI-readiness (--min-score ${MIN_SCORE})..."
+              postman spec ai-readiness "$SPEC_PATH" --min-score "$MIN_SCORE"
+              ran_any="true"
+            fi
+          fi
+
+          if [[ -n "$COLLECTION_PATH" ]]; then
+            col_help="$(postman collection -h 2>&1 || true)"
+            if grep -q 'ai-readiness' <<< "$col_help"; then
+              echo "Running Postman collection AI-readiness (--min-score ${MIN_SCORE})..."
+              postman collection ai-readiness "$COLLECTION_PATH" --min-score "$MIN_SCORE"
+              ran_any="true"
+            fi
+          fi
+
+          if [[ "$ran_any" == "false" ]]; then
+            echo "::notice::Installed Postman CLI version does not expose 'ai-readiness'; threshold was enforced by offline contract-readiness."
+          fi
+
+      - name: Restore Postman collection dependencies
+        if: inputs.install-dependencies && inputs.run-collection-tests && inputs.collection-path != ''
+        run: |
+          set -euo pipefail
+          top_help="$(postman -h 2>&1 || true)"
+          if grep -qE '(^|[[:space:]])dependency([[:space:]]|$)' <<< "$top_help"; then
+            postman dependency install
+          else
+            echo "::notice::Installed Postman CLI does not support 'postman dependency install'; skipping."
+          fi
+
+      - name: Run behavioral HTTP and MCP collection tests
+        if: inputs.run-collection-tests && inputs.collection-path != ''
+        env:
+          COLLECTION_PATH: ${{ inputs.collection-path }}
+          ENVIRONMENT_PATH: ${{ inputs.environment-path }}
+          GLOBALS_PATH: ${{ inputs.globals-path }}
+          TARGET_BASE_URL: ${{ inputs.target-base-url }}
+          ALLOW_STDIO_MCP: ${{ inputs.allow-stdio-mcp }}
+          MCP_BEARER_TOKEN: ${{ secrets.MCP_BEARER_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p postman-runs
+          run_help="$(postman collection run -h 2>&1 || true)"
+
+          args=("$COLLECTION_PATH")
+          if [[ -n "$ENVIRONMENT_PATH" ]]; then
+            args+=(-e "$ENVIRONMENT_PATH")
+          fi
+          if [[ -n "$GLOBALS_PATH" ]]; then
+            args+=(-g "$GLOBALS_PATH")
+          fi
+          if [[ -n "$TARGET_BASE_URL" ]]; then
+            args+=(--env-var "base_url=${TARGET_BASE_URL}")
+          fi
+          if [[ -n "${MCP_BEARER_TOKEN:-}" ]]; then
+            args+=(--env-var "token=${MCP_BEARER_TOKEN}" --env-var "MCP_TOKEN=${MCP_BEARER_TOKEN}")
+          fi
+          if [[ "$ALLOW_STDIO_MCP" == "true" ]] && grep -q -- '--allow-stdio' <<< "$run_help"; then
+            args+=(--allow-stdio)
+          fi
+
+          # Local v3 collections under postman/collections/ support only the 'cli' reporter
+          # and persist structured YAML run summaries via --output postman-runs.
+          if grep -q -- '--output' <<< "$run_help"; then
+            args+=(-r cli --output postman-runs)
+          elif [[ -f "$COLLECTION_PATH" ]]; then
+            args+=(
+              -r "cli,json"
+              --reporter-json-export postman-runs/collection-run.json
+              --reporter-json-omitAllHeadersAndBody
+            )
+          else
+            args+=(-r cli)
+          fi
+
+          postman collection run "${args[@]}"
+
+      - name: Upload Postman run artifacts
+        if: always() && inputs.run-collection-tests && inputs.collection-path != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: postman-runs${{ inputs.artifact-suffix && format('-{0}', inputs.artifact-suffix) || '' }}
+          path: ${{ inputs.working-directory }}/postman-runs
+          if-no-files-found: ignore
+          retention-days: ${{ inputs.artifact-retention-days }}
+
+      - name: Log out of Postman CLI
+        if: always() && steps.auth.outputs.authenticated == 'true'
+        run: postman logout || true
+
+  workspace-publish:
+    name: Publish Reviewed Artifacts to Postman Workspace
+    needs: [contract-readiness, postman-gates]
+    if: >-
+      always() &&
+      inputs.publish-on-merge &&
+      github.event_name == 'push' &&
+      (needs.contract-readiness.result == 'success' || needs.contract-readiness.result == 'skipped') &&
+      (needs.postman-gates.result == 'success' || needs.postman-gates.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Check out merged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Install Postman CLI
+        env:
+          CLI_VER: ${{ inputs.postman-cli-version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$CLI_VER" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error title=Invalid postman-cli-version::Version must contain only letters, digits, dots, underscores, or hyphens."
+            exit 2
+          fi
+          if ! npm install -g "postman-cli@${CLI_VER}"; then
+            curl -sSfL "https://dl-cli.pstmn.io/install/unix.sh" | sh
+            if [[ -d "$HOME/.postman" ]]; then
+              echo "$HOME/.postman" >> "$GITHUB_PATH"
+              export PATH="$HOME/.postman:$PATH"
+            fi
+          fi
+          postman --version
+
+      - name: Push workspace entities (safe create/update strategy)
+        id: publish
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          POSTMAN_API_KEY: ${{ secrets.POSTMAN_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "push" ]]; then
+            echo "::error title=Unsafe event for workspace push::Refusing to run 'postman workspace push' on event '${EVENT_NAME}'. Publish only after merge on push."
+            exit 1
+          fi
+          if [[ -z "${POSTMAN_API_KEY:-}" ]]; then
+            echo "::warning title=Skipped workspace push::publish-on-merge is true, but POSTMAN_API_KEY secret was not supplied."
+            echo "authenticated=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          postman login --with-api-key "$POSTMAN_API_KEY"
+          echo "authenticated=true" >> "$GITHUB_OUTPUT"
+          top_help="$(postman -h 2>&1 || true)"
+          if grep -qE '(^|[[:space:]])workspace([[:space:]]|$)' <<< "$top_help"; then
+            postman workspace push -y
+          else
+            echo "::error title=Unsupported Postman CLI version::Installed Postman CLI does not support 'postman workspace push'."
+            exit 1
+          fi
+
+      - name: Log out of Postman CLI
+        if: always() && steps.publish.outputs.authenticated == 'true'
+        run: postman logout || true
+
+  gate:
+    name: Postman API governance gate
+    if: always()
+    needs: [contract-readiness, postman-gates, workspace-publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Summarize and enforce API governance checks
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          {
+            echo '## Postman API Governance & AI-Readiness'
+            echo
+            echo '| Gate | Result |'
+            echo '|---|---|'
+            echo "$RESULTS" | jq -r 'to_entries[] | "| \(.key) | \(.value.result) |"'
+            echo
+            echo 'See docs/postman-api-governance.md in Fadil369/B.I.Lab for gate semantics and limitations.'
+          } >> "$GITHUB_STEP_SUMMARY"
+          failed=$(echo "$RESULTS" | jq -r '[to_entries[] | select(.value.result == "failure" or .value.result == "cancelled") | .key] | join(", ")')
+          if [[ -n "$failed" ]]; then
+            echo "::error title=Postman API governance gate::Failed checks: $failed"
+            exit 1
+          fi
