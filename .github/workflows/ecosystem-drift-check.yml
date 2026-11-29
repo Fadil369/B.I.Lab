@@ -1,0 +1,57 @@
+# Internal CI for this library (not reusable): weekly and on-demand BrainSAIT ecosystem readiness and drift audit.
+name: Ecosystem Drift Check
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "script/ecosystem-audit/**"
+      - ".github/workflows/ecosystem-drift-check.yml"
+      - ".gitmodules"
+      - "projects/**"
+
+permissions:
+  contents: read
+
+jobs:
+  ecosystem-audit:
+    name: Fleet Readiness Scorecard
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out B.I.Lab and public project submodules
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Run ecosystem_audit unit tests
+        run: python3 -m unittest -v script/ecosystem-audit/test_ecosystem_audit.py
+
+      - name: Audit B.I.Lab control plane and indexed BrainSAIT submodules
+        run: |
+          set -euo pipefail
+          python3 script/ecosystem-audit/ecosystem_audit.py \
+            --root . \
+            --projects-dir projects \
+            --output ecosystem-audit-report.json \
+            --markdown ecosystem-scorecard.md
+          cat ecosystem-scorecard.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload ecosystem readiness scorecard artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ecosystem-readiness-scorecard
+          path: |
+            ecosystem-audit-report.json
+            ecosystem-scorecard.md
+          if-no-files-found: error
+          retention-days: 90
