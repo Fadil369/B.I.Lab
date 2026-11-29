@@ -1,0 +1,85 @@
+# Internal CI for this library (not reusable): validate SHA-pin compliance on Dependabot PRs and report SHA remediation hints.
+name: Dependabot SHA Pin Guard
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/*.yml"
+      - "examples/*.yml"
+      - "script/guard_workflows.py"
+      - ".github/workflows/dependabot-sha-pin.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-sha-pins:
+    name: Validate Dependabot Action SHA Pins
+    if: github.event_name == 'workflow_dispatch' || github.actor == 'dependabot[bot]' || startsWith(github.head_ref, 'dependabot/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Audit Dependabot tag refs and convention compliance
+        env:
+          PR_HEAD_REF: ${{ github.head_ref }}
+          TRIGGER_EVENT: ${{ github.event_name }}
+        run: |
+          set -uo pipefail
+          report_file="$RUNNER_TEMP/dependabot-tag-check.txt"
+          python3 script/guard_workflows.py fix --check --include-examples | tee "$report_file"
+          fix_check_rc=${PIPESTATUS[0]}
+
+          {
+            echo "## Dependabot Action SHA-Pin Audit"
+            echo ""
+            echo "- Event: \`${TRIGGER_EVENT}\`"
+            if [[ -n "$PR_HEAD_REF" ]]; then
+              echo "- Head branch: \`${PR_HEAD_REF}\`"
+            fi
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ $fix_check_rc -ne 0 ]]; then
+            {
+              echo "### Unpinned Tag References Detected"
+              echo ""
+              echo "\`guard_workflows.py\` detected mutable tag references. Resolve them to 40-char commit SHAs:"
+              echo ""
+              echo '```yaml'
+            } >> "$GITHUB_STEP_SUMMARY"
+
+            while IFS= read -r tag_line; do
+              [[ "$tag_line" == DEPENDABOT-TAG:* ]] || continue
+              uses_expr="${tag_line#*uses: }"
+              python3 script/guard_workflows.py resolve "$uses_expr" | tee -a "$GITHUB_STEP_SUMMARY"
+            done < "$report_file"
+
+            {
+              echo '```'
+              echo ""
+              echo "Local auto-remediation command:"
+              echo ""
+              echo '```sh'
+              echo "python3 script/guard_workflows.py fix --include-examples --commit"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          python3 script/guard_workflows.py check --include-examples
+          guard_rc=$?
+          if [[ $guard_rc -eq 0 ]]; then
+            echo "All workflow and example action pins comply with 40-char commit SHA + version comment rules." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$guard_rc"
