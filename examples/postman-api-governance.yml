@@ -1,0 +1,32 @@
+# Example caller: Postman API contract, governance, MCP testing, and AI-readiness CI
+# Runs offline OpenAPI/Postman AI-readiness + PHI safety checks on every PR and push,
+# executes Postman CLI lint and behavioral HTTP/MCP tests against an isolated mock/staging URL,
+# and optionally pushes reviewed workspace entities after merge to main.
+name: API Governance & AI-Readiness
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  api-governance:
+    uses: Fadil369/B.I.Lab/.github/workflows/postman-api-ci.yml@v1
+    permissions:
+      contents: read
+    with:
+      spec-path: openapi/bpr-hub-api.openapi.yaml
+      collection-path: postman/collections/bpr-hub
+      min-score: 80
+      run-offline-readiness: true
+      run-postman-lint: true
+      run-postman-ai-readiness: true
+      run-collection-tests: false
+      publish-on-merge: false
+    secrets:
+      POSTMAN_API_KEY: ${{ secrets.POSTMAN_API_KEY }}
+      MCP_BEARER_TOKEN: ${{ secrets.MCP_BEARER_TOKEN }}
+      tools-token: ${{ secrets.BILAB_READ_TOKEN }}
